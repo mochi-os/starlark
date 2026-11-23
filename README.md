@@ -14,6 +14,12 @@ apps stay self-contained and pin the version they shipped with.
   the service that owns it, held in cache space for the response's max-age.
 - `recommendations.star` - the recommendations service's list for a type and
   language, held in cache space for an hour.
+- `games.star` - the turn-based games' shared protocol (chess, go, words):
+  version-tuple ordering over complete snapshots, reconciliation, the inbound
+  event gate, and the chat and message-list actions. Each app passes its own
+  spec (columns, terminal statuses, players, snapshot validator).
+- `duels.star` - resignation and draw offers for the two-player games (chess,
+  go), loaded after `games.star`.
 
 ## Checks
 
