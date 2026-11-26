@@ -5,6 +5,7 @@
 """Interleavings of attachments.star no request can be timed to reach: the
 library's source is run as Python, which its syntax allows (check.py parses it
 so), against a scripted mochi that records every call."""
+import sqlite3
 import unittest
 from pathlib import Path
 
@@ -95,6 +96,66 @@ class TestAdopt(unittest.TestCase):
         store = Store(cached=False)
         store.scope["attachment_adopt"]("a1", "requester")
         self.assertIn("mochi.stream", store.mochi.calls)
+
+
+class Table:
+    """One user's attachments, in SQLite, as attachment_clear meets them: two
+    rows of the object listing/1, one of its comments, one of another object,
+    and a row another request saves to listing/1 just after the clear reads
+    it, as an upload or a copy lands while the object is being deleted."""
+
+    def __init__(self):
+        self.database = sqlite3.connect(":memory:")
+        self.database.row_factory = sqlite3.Row
+        self.database.execute("create table attachments ( id text not null primary key, object text not null, kind text not null, entity text not null default '', name text not null )")
+        self.database.executemany("insert into attachments ( id, object, kind, name ) values ( ?, ?, ?, ? )", [
+            ("a1", "listing/1", "object", "photo.png"), ("a2", "listing/1", "object", "manual.pdf"),
+            ("c1", "listing/1", "comment", "note.png"), ("o1", "listing/2", "object", "other.png")])
+        self.saved = False
+        self.deletes = []   # (sql, args) of each delete from attachments
+        self.files = []     # each file deleted
+        self.mochi = Mochi({
+            "mochi.db.rows": self.rows,
+            "mochi.db.execute": self.execute,
+            "mochi.file.clean": lambda name, room: name,
+            "mochi.file.delete": self.files.append,
+        })
+        self.scope = library(self.mochi)
+
+    def rows(self, sql, *args):
+        answer = [dict(row) for row in self.database.execute(sql, args)]
+        if not self.saved:
+            self.saved = True
+            self.database.execute("insert into attachments ( id, object, kind, name ) values ( 'late', 'listing/1', 'object', 'late.png' )")
+        return answer
+
+    def execute(self, sql, *args):
+        if sql.startswith("delete from attachments"):
+            self.deletes.append((sql, args))
+        self.database.execute(sql, args)
+
+    def ids(self):
+        return [row["id"] for row in self.database.execute("select id from attachments order by id")]
+
+
+class TestClear(unittest.TestCase):
+
+    def setUp(self):
+        self.table = Table()
+        self.table.scope["attachment_clear"]("listing/1")
+
+    def test_a_row_saved_while_it_runs_goes_too(self):
+        self.assertNotIn("late", self.table.ids(), "THE POINT: a row saved between the clear's read and its delete outlived its object")
+
+    def test_its_delete_is_one_statement_scoped_to_the_object_and_kind(self):
+        self.assertEqual(self.table.deletes, [("delete from attachments where object=? and kind=?", ("listing/1", "object"))])
+
+    def test_no_row_of_another_object_or_kind_is_touched(self):
+        self.assertIn("o1", self.table.ids())
+        self.assertIn("c1", self.table.ids())
+
+    def test_the_files_deleted_are_those_of_the_rows_read(self):
+        self.assertEqual(sorted(self.table.files), ["a1_photo.png", "a2_manual.pdf"])
 
 
 if __name__ == "__main__":

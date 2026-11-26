@@ -620,15 +620,16 @@ def attachment_remove(row):
     return True
 
 # attachment_clear(object, kind="object") deletes every attachment of object, a
-# thing of that kind: rows, own files and cached copies. Each row read is
-# deleted by its id, with its file: one saved to the object while the clear
-# runs keeps both its row and its file, where deleting every row of the object
-# took the new row and left its file on disk with nothing to find it by.
+# thing of that kind: rows, own files and cached copies. Every row of the object
+# goes, one saved while the clear runs among them: a cleared object is being
+# deleted or replaced, and a row kept would outlive it. The files deleted are
+# those of the rows read: a file whose row was saved after the read is not
+# deleted here, and is the orphan sweep's to collect (attachment_sweep).
 def attachment_clear(object, kind="object"):
     kind = attachment_kind(kind)
     rows = mochi.db.rows("select * from attachments where object=? and kind=?", object, kind) or []
+    mochi.db.execute("delete from attachments where object=? and kind=?", object, kind)
     for row in rows:
-        mochi.db.execute("delete from attachments where id=?", row["id"])
         if not row.get("entity"):
             mochi.file.delete(attachment_filename(row["id"], row["name"]))
         attachment_forget(row)
