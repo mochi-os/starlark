@@ -735,26 +735,76 @@ def attachment_entry(id, name, requester=""):
         return {"name": name, "cache": attachment_cache_name(id)}
     return {"name": name, "file": attachment_filename(id, row["name"])}
 
-# attachment_extract(archive, entry, object, name, ..., kind) stores one archive
-# entry as an attachment of object, a thing of that kind, streaming from the
-# container without reading the bytes. Returns the response dict, or None if
-# the entry is absent.
-def attachment_extract(archive, entry, object, name, content_type="", caption="", description="", kind="object"):
-    kind = attachment_kind(kind)
+# attachment_extract(archive, entry, object, name, ..., kind, size) stores one
+# archive entry as an attachment of object, a thing of that kind, streaming
+# from the container without reading the bytes. Returns the response dict, or
+# None if the entry is absent or is not the size given.
+def attachment_extract(archive, entry, object, name, content_type="", caption="", description="", kind="object", size=None):
+    staged = attachment_unpack(archive, entry, name, content_type, size)
+    if not staged:
+        return None
+    attachment_insert(None, object, staged, caption, description, kind)
+    return attachment_map(attachment_row(staged["id"]), mochi.app.url(), "")
+
+# attachment_unpack(archive, entry, name, content_type="", size=None) -> dict
+# or None: Writes one archive entry to the file an attachment of that name
+# lives in, under a fresh id, and records no row: attachment_insert records it.
+# A caller writing many rows at once (an import) puts every file down first and
+# then the rows in one transaction, so a refusal part-way leaves no rows; a
+# file whose row never lands is the orphan sweep's to collect. size is the
+# length the archive's own manifest names for the entry: one written at any
+# other length - cut short, or another entry's bytes - is removed and None
+# answered, so it is never recorded as whole; a size that is not a length
+# equals no written count and is refused the same way. Answers id, name, size
+# and content_type.
+def attachment_unpack(archive, entry, name, content_type="", size=None):
     # The name comes out of a user-supplied import archive, so it is canonical
     # here for the same reason it is on every other entry point - and because a
     # non-string would otherwise abort the whole import inside mochi.file.clean.
     name = attachment_name(name)
     id = mochi.uid()
-    size = mochi.archive.extract(archive, entry, attachment_filename(id, name))
-    if size == None:
+    file = attachment_filename(id, name)
+    written = mochi.archive.extract(archive, entry, file)
+    if written == None:
         return None
-    content_type = attachment_type(name, content_type, attachment_filename(id, name))
-    attachment_row_append(id, object, kind, name, size, content_type, "",
-                          attachment_text(caption, attachment_text_maximum),
-                          attachment_text(description, attachment_text_maximum),
-                          mochi.time.now(), "")
-    return attachment_map(attachment_row(id), mochi.app.url(), "")
+    if size != None and written != size:
+        mochi.log.debug("attachment_unpack refusing %s: %d bytes where the manifest names %s", str(entry), written, str(size))
+        mochi.file.delete(file)
+        return None
+    return {"id": id, "name": name, "size": written,
+            "content_type": attachment_type(name, attachment_text(content_type, attachment_name_maximum), file)}
+
+# attachment_stage(name, data, content_type="") -> dict or None: The same as
+# attachment_unpack for bytes already in hand (an import's inline data): the
+# file is written and no row recorded. None for bytes past the object limit.
+def attachment_stage(name, data, content_type=""):
+    name = attachment_name(name)
+    if type(data) != "bytes" and type(data) != "string":
+        return None
+    if len(data) > mochi.file.maximum():
+        mochi.log.debug("attachment_stage refusing %s: %d bytes exceeds the object limit", name, len(data))
+        return None
+    id = mochi.uid()
+    mochi.file.write(attachment_filename(id, name), data)
+    return {"id": id, "name": name, "size": len(data),
+            "content_type": attachment_type(name, attachment_text(content_type, attachment_name_maximum), data=data)}
+
+# attachment_insert(handle, object, staged, caption="", description="",
+# kind="object") records the row for a file attachment_unpack or
+# attachment_stage put down, at the end of object's order. handle is an open
+# mochi.db.transaction(), so the row commits or rolls back with the caller's
+# other writes, or None to write it on its own. A transaction holds the write
+# lock, so inside one every write must go through its handle: a second
+# connection's write would wait on the lock until the busy timeout.
+def attachment_insert(handle, object, staged, caption="", description="", kind="object"):
+    kind = attachment_kind(kind)
+    run = handle.execute if handle else mochi.db.execute
+    run("""insert into attachments ( id, object, kind, entity, name, size, content_type, creator, caption, description, rank, created )
+           values ( ?, ?, ?, '', ?, ?, ?, '', ?, ?, ( select coalesce( max( rank ), 0 ) + 1 from attachments where object=? and kind=? ), ? )""",
+        staged["id"], object, kind, staged["name"], staged["size"], staged["content_type"],
+        attachment_text(caption, attachment_text_maximum),
+        attachment_text(description, attachment_text_maximum),
+        object, kind, mochi.time.now())
 
 # ---------------------------------------------------------------------------
 # Variants and cache naming
