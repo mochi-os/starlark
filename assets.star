@@ -144,7 +144,8 @@ def asset_send(a, entry, record, control):
 # caller words it, as people does for a person it cannot find. A service that
 # cannot be reached, or that fails, answers 502 or its own 5xx under
 # unavailable, so a client keeps the copy it holds. The cache is kept in the
-# caller's storage, which an anonymous caller has only on an entity's route.
+# caller's storage, or for a request with none - an anonymous caller on a class
+# route - in the app's anonymous folder, which every such request shares.
 def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False, version=None, missing="errors.asset_not_set", unavailable="errors.asset_unavailable"):
     # mochi.remote.stream aborts the action as a 500 on a malformed id, so
     # refuse one here as a 404 instead.
@@ -160,7 +161,9 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
     # An anonymous caller on an entity's route runs with the entity owner's
     # storage, and keeps its entries apart there: the owner's own were fetched
     # as the owner, and an anonymous caller is answered only what a fetch
-    # naming nobody is. Anonymous on a class route has no storage at all. A
+    # naming nobody is. Anonymous on a class route has no storage, and core
+    # gives every such request the app's one anonymous folder: what it holds
+    # is the same answer a fetch naming nobody gets, whoever asked. A
     # signed-in caller runs with their own storage on every route, a hosted
     # domain's included: only an action declared "site" moves them onto the
     # owner's, and no asset action declares it. A core older than that rule
@@ -172,7 +175,7 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
     elif a.entity != None and not a.owner and a.domain.route != None and a.domain.route.context:
         name = "viewer/" + a.user.id + "/" + name
     record = name + ".json"
-    cached = (a.user != None or a.entity != None) and mochi.text.valid(record, "filepath")
+    cached = mochi.text.valid(record, "filepath")
     kept = None
     if cached:
         kept = json.decode(str(mochi.cache.read(record) or ""), None)
