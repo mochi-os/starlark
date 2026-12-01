@@ -14,8 +14,9 @@
 # Every definition is prefixed asset_; each app vendors this file as a symlink
 # into apps/<app>/lib/, listed first in app.json "execute".
 
-# How long a relayed asset is served from cache space, in seconds, and the
-# max-age its response carries.
+# How long a relayed asset is served from cache space, in seconds from when its
+# service was asked for it, and the most its response tells the browser to keep
+# it for.
 asset_lifetime = 300
 
 # Per-slot byte caps matching what the people app accepts on upload; the routes
@@ -23,6 +24,14 @@ asset_lifetime = 300
 # The favicon takes the avatar's cap, since people answers a person with no
 # favicon with their avatar. Unknown slots fall back to the largest cap.
 asset_maximum = {"avatar": 2 * 1024 * 1024, "banner": 10 * 1024 * 1024, "favicon": 2 * 1024 * 1024}
+
+# The most an asset's record is kept at, in bytes of its JSON: what a data
+# answer comes to. The answer is the remote host's and nothing else bounds it
+# short of a frame, while a kept one takes the room of every other entry - for
+# an anonymous caller, in a folder every visitor shares. Past the largest
+# answer the people app gives, a person's information with a profile at its
+# limit.
+asset_record_maximum = 1024 * 1024
 
 # Assets the people service answers as data, never as bytes: bytes offered for
 # one are not an answer the routes relaying it - which their pages read as JSON
@@ -69,9 +78,39 @@ def asset_plain(value, depth=0):
 # asset_name(service, entity, asset) -> string: The cache entry holding an
 # asset's bytes. Beside it, under the same name with ".json" appended, is what
 # the service answered: the data, the bytes' content type and size, or that the
-# asset is not set.
+# asset is not set, each with when the service was asked.
 def asset_name(service, entity, asset):
     return "assets/" + service + "/" + entity + "/" + asset
+
+# asset_left(asked, lifetime) -> int: How many seconds are left of the lifetime
+# of an answer its service was asked for at asked. It runs from the asking, not
+# from when the answer had been relayed and kept: a client that takes its time
+# over the body does not put off when the service is asked again. 0 for
+# anything but a time - a record kept before records were stamped holds none -
+# and for one still to come, as a clock put back leaves.
+def asset_left(asked, lifetime):
+    if type(asked) != "int":
+        return 0
+    age = mochi.time.now() - asked
+    if age < 0 or age >= lifetime:
+        return 0
+    return lifetime - age
+
+# asset_keep(record, kept, asked, lifetime) -> bool: Write what the service
+# answered as the asset's record, stamped with when it was asked. False, with
+# nothing written, when the answer has outlived the lifetime by now, or is past
+# the most a record is kept at. One caller's lifetime shorter than the usual
+# does not keep an answer from the others: it is applied when the record is
+# read.
+def asset_keep(record, kept, asked, lifetime):
+    if asset_left(asked, max(lifetime, asset_lifetime)) == 0:
+        return False
+    kept["asked"] = asked
+    text = json.encode(kept)
+    if len(text) > asset_record_maximum:
+        return False
+    mochi.cache.write(record, text)
+    return True
 
 # asset_status(header) -> int: What the relay answers when the service did not
 # answer 200: the service's own 4xx or 5xx when it names one, and 502 when it
@@ -139,7 +178,11 @@ def asset_send(a, entry, record, control):
 # the response and None is returned. public marks the response cacheable by
 # shared caches. version is a token the page sends to fetch a changed asset at
 # once - the menu reloading the user's own avatar after they change it - and
-# names its own entry, rather than meeting the one cached before the change.
+# names its own entry, rather than meeting the one cached before the change. It
+# does so for a signed-in caller alone: the request chooses it, and an anonymous
+# one's entries are in a folder every visitor shares, where each value sent
+# would be another entry. Anonymous callers share one entry for the asset, and
+# meet a changed one when it lapses.
 # missing is the label a 4xx answers with, the asset's own "not set" unless the
 # caller words it, as people does for a person it cannot find. A service that
 # cannot be reached, or that fails, answers 502 or its own 5xx under
@@ -153,10 +196,9 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         a.error.label(404, "errors.asset_unavailable", asset=asset, log=False)
         return None
     scope = "public" if public else "private"
-    control = scope + ", max-age=" + str(lifetime)
 
     name = asset_name(service, entity, asset)
-    if version:
+    if version and a.user != None:
         name = name + "." + mochi.crypto.hash.sha256(str(version))[:16]
     # An anonymous caller on an entity's route runs with the entity owner's
     # storage, and keeps its entries apart there: the owner's own were fetched
@@ -181,11 +223,11 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         kept = json.decode(str(mochi.cache.read(record) or ""), None)
         if type(kept) != "dict":
             kept = None
-        age = mochi.cache.age(record)
-        if kept != None and age != None and age < lifetime:
+        left = asset_left(kept.get("asked"), lifetime) if kept != None else 0
+        if left > 0:
             # What is left of the entry's lifetime, so a browser's copy expires
             # when the entry does, not a whole lifetime after it.
-            remaining = scope + ", max-age=" + str(lifetime - age)
+            remaining = scope + ", max-age=" + str(left)
             if kept.get("missing") == True:
                 a.error.label(404, missing, asset=asset, log=False)
                 return None
@@ -201,6 +243,9 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
     # Asked at most twice: a second time only when kept bytes the service still
     # vouches for have gone by the time they are served.
     for attempt in (1, 2):
+        # Taken before the service is asked: it vouches for what it answers as
+        # of then, however long the answer takes to come and to be relayed.
+        asked = mochi.time.now()
         s = mochi.remote.stream(entity, service, asset, {})
         if not s:
             a.error.label(502, unavailable, asset=asset, log=False)
@@ -212,12 +257,15 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
             # and is asked about again.
             status = asset_status(header)
             if cached and status == 404:
-                mochi.cache.write(record, json.encode({"missing": True}))
+                asset_keep(record, {"missing": True}, asked, lifetime)
             a.error.label(status, missing if status < 500 else unavailable, asset=asset, log=False)
             return None
+        # The browser keeps the answer no longer than it is kept here: what is
+        # left by now, as a service slow to answer has used some.
+        control = scope + ", max-age=" + str(asset_left(asked, lifetime))
         if "data" in header:
             if cached and asset_plain(header["data"]):
-                mochi.cache.write(record, json.encode({"data": header["data"]}))
+                asset_keep(record, {"data": header["data"]}, asked, lifetime)
             a.header("Cache-Control", control)
             return {"data": header["data"]}
         if asset in asset_data:
@@ -252,7 +300,7 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         if attempt == 1 and cached and tag and kept != None and kept.get("tag") == tag and kept.get("type") == content and size >= 0 and mochi.cache.size(entry) == size:
             s.close()
             if asset_send(a, entry, kept, control):
-                mochi.cache.write(record, json.encode(kept))
+                asset_keep(record, kept, asked, lifetime)
                 return None
             continue
         break
@@ -270,11 +318,13 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         return None
     a.write.stream(s, maximum=maximum, cache=entry, size=size)
     # Kept whole, or kept for a revalidation answered 304: the record follows,
-    # and the bytes of an image since replaced are let go.
+    # and the bytes of an image since replaced are let go. A relay that outlived
+    # the lifetime - the client took that long over the body - keeps nothing.
     kept_size = mochi.cache.size(entry)
     if kept_size != None and (size < 0 or kept_size == size):
         fresh["size"] = kept_size
-        if kept != None and "type" in kept and asset_entry(name, kept) != entry:
+        if not asset_keep(record, fresh, asked, lifetime):
+            mochi.cache.delete(entry)
+        elif kept != None and "type" in kept and asset_entry(name, kept) != entry:
             mochi.cache.delete(asset_entry(name, kept))
-        mochi.cache.write(record, json.encode(fresh))
     return None
