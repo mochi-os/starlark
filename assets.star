@@ -112,6 +112,24 @@ def asset_keep(record, kept, asked, lifetime):
     mochi.cache.write(record, text)
     return True
 
+# asset_settle(name, record, entry, fresh, kept, asked, lifetime): Settle what a
+# relay kept on the way through, its bytes at entry: fresh becomes the asset's
+# record, stamped with asked, and the bytes of an image since replaced, which
+# kept, the record read before the relay, named, are let go. A relay that
+# outlived the lifetime - the client took that long over the body - writes no
+# record, and lets its bytes go only where no record still fresh names them: a
+# quicker relay, asked for since, keeps the same bytes under the same name, and
+# readers judge its record by when it was asked.
+def asset_settle(name, record, entry, fresh, kept, asked, lifetime):
+    if asset_keep(record, fresh, asked, lifetime):
+        if kept != None and "type" in kept and asset_entry(name, kept) != entry:
+            mochi.cache.delete(asset_entry(name, kept))
+        return
+    current = json.decode(str(mochi.cache.read(record) or ""), None)
+    if type(current) == "dict" and type(current.get("type")) == "string" and asset_entry(name, current) == entry and asset_left(current.get("asked"), max(lifetime, asset_lifetime)) > 0:
+        return
+    mochi.cache.delete(entry)
+
 # asset_status(header) -> int: What the relay answers when the service did not
 # answer 200: the service's own 4xx or 5xx when it names one, and 502 when it
 # answered nothing usable - the stream closed, or a status that is not one. A
@@ -317,14 +335,9 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         a.write.stream(s, maximum=maximum, size=size)
         return None
     a.write.stream(s, maximum=maximum, cache=entry, size=size)
-    # Kept whole, or kept for a revalidation answered 304: the record follows,
-    # and the bytes of an image since replaced are let go. A relay that outlived
-    # the lifetime - the client took that long over the body - keeps nothing.
+    # Kept whole, or kept for a revalidation answered 304: the record follows.
     kept_size = mochi.cache.size(entry)
     if kept_size != None and (size < 0 or kept_size == size):
         fresh["size"] = kept_size
-        if not asset_keep(record, fresh, asked, lifetime):
-            mochi.cache.delete(entry)
-        elif kept != None and "type" in kept and asset_entry(name, kept) != entry:
-            mochi.cache.delete(asset_entry(name, kept))
+        asset_settle(name, record, entry, fresh, kept, asked, lifetime)
     return None
