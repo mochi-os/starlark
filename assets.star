@@ -119,14 +119,16 @@ def asset_keep(record, kept, asked, lifetime):
 # outlived the lifetime - the client took that long over the body - writes no
 # record, and lets its bytes go only where no record still fresh names them: a
 # quicker relay, asked for since, keeps the same bytes under the same name, and
-# readers judge its record by when it was asked.
+# readers judge its record by when it was asked. Only a validator names bytes:
+# without one every relay writes to the asset's own name, and the slow relay's
+# older bytes may have replaced the quicker one's there, so they go.
 def asset_settle(name, record, entry, fresh, kept, asked, lifetime):
     if asset_keep(record, fresh, asked, lifetime):
         if kept != None and "type" in kept and asset_entry(name, kept) != entry:
             mochi.cache.delete(asset_entry(name, kept))
         return
     current = json.decode(str(mochi.cache.read(record) or ""), None)
-    if type(current) == "dict" and type(current.get("type")) == "string" and asset_entry(name, current) == entry and asset_left(current.get("asked"), max(lifetime, asset_lifetime)) > 0:
+    if type(current) == "dict" and type(current.get("type")) == "string" and type(current.get("tag")) == "string" and asset_entry(name, current) == entry and asset_left(current.get("asked"), max(lifetime, asset_lifetime)) > 0:
         return
     mochi.cache.delete(entry)
 
