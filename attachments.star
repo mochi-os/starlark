@@ -1729,13 +1729,19 @@ def attachment_migrate():
         id = attachment.get("id")
         if not attachment_identifier(id) or attachment_exists(id):
             continue
+        # A row a 0.4.181-0.4.195 core deleted was kept, marked and emptied,
+        # and exported with the rest: it belongs to no object, and no object
+        # lists it.
+        object = attachment.get("object", "")
+        if type(object) != "string" or not object:
+            continue
         name = attachment_name(attachment.get("name", ""))
         entity = attachment_text(attachment.get("entity", ""), attachment_name_maximum)
         if not entity:
             attachment_relocate(id, name, attachment.get("file", ""))
         mochi.db.execute(
             "insert into attachments ( id, object, entity, name, size, content_type, creator, caption, description, rank, created ) values ( ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? )",
-            id, attachment.get("object", ""), entity, name, attachment.get("size", 0),
+            id, object, entity, name, attachment.get("size", 0),
             attachment.get("content_type", ""), attachment.get("creator", ""), attachment.get("caption", ""),
             attachment.get("description", ""), attachment.get("rank", 0),
             attachment.get("created", 0) or mochi.time.now())
