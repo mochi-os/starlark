@@ -192,8 +192,20 @@ def asset_send(a, entry, record, control):
     a.header("ETag", "")
     return False
 
+# asset_stream(entity, service, asset, anonymous) -> stream or None: The
+# service's answer for an asset, asked anonymously first where anonymous says
+# so (asset_serve). A core older than the anonymous keyword raises on it, and
+# Starlark cannot catch that, so the keyword is passed only on a core that has
+# mochi.text.cut, which ships in the same release.
+def asset_stream(entity, service, asset, anonymous):
+    if anonymous and hasattr(mochi.text, "cut"):
+        s = mochi.remote.stream(entity, service, asset, {}, anonymous=True)
+        if s:
+            return s
+    return mochi.remote.stream(entity, service, asset, {})
+
 # asset_serve(a, entity, service, asset, lifetime, public, version, missing,
-# unavailable) -> dict or None: Answer an entity's asset from the service that
+# unavailable, anonymous) -> dict or None: Answer an entity's asset from the service that
 # owns it: {"data": ...} for a data answer, otherwise the bytes are written to
 # the response and None is returned. public marks the response cacheable by
 # shared caches. version is a token the page sends to fetch a changed asset at
@@ -209,7 +221,12 @@ def asset_send(a, entry, record, control):
 # unavailable, so a client keeps the copy it holds. The cache is kept in the
 # caller's storage, or for a request with none - an anonymous caller on a class
 # route - in the app's anonymous folder, which every such request shares.
-def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False, version=None, missing="errors.asset_not_set", unavailable="errors.asset_unavailable"):
+# anonymous asks the service without naming the caller, for an asset its
+# service answers to anyone (an event declared anonymous): the entity's server
+# then never learns whose page drew it. It is asked so only where the public
+# directory places the entity, and as the caller where only the caller's own
+# learned routes do.
+def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False, version=None, missing="errors.asset_not_set", unavailable="errors.asset_unavailable", anonymous=False):
     # mochi.remote.stream aborts the action as a 500 on a malformed id, so
     # refuse one here as a 404 instead.
     if not entity or (not mochi.text.valid(entity, "entity") and not mochi.text.valid(entity, "fingerprint")):
@@ -266,7 +283,7 @@ def asset_serve(a, entity, service, asset, lifetime=asset_lifetime, public=False
         # Taken before the service is asked: it vouches for what it answers as
         # of then, however long the answer takes to come and to be relayed.
         asked = mochi.time.now()
-        s = mochi.remote.stream(entity, service, asset, {})
+        s = asset_stream(entity, service, asset, anonymous)
         if not s:
             a.error.label(502, unavailable, asset=asset, log=False)
             return None

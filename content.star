@@ -19,19 +19,33 @@ def content_text(e, key, fallback=None):
 		return value
 	return fallback
 
+# The largest integer the database binds; the smallest is one below its
+# negation. attachments.star's attachment_number holds a peer's numbers to the
+# same bound and the same float rules (it also refuses negatives): the two are
+# vendored separately, so a change to one belongs in the other.
+content_number_maximum = 9223372036854775807
+
 # content_number(e, key, fallback) -> int: a numeric field from an event
 # payload. Floats and numeric strings are accepted: a JSON round trip (a
 # broadcast replay) turns an int into a float, and the wire is not always CBOR.
+# A value no integer the database binds can hold reads as the fallback: int()
+# raises on NaN and the infinities, which are ordinary floats to a peer, and a
+# number past the bound aborts the caller at its first SQL bind.
 def content_number(e, key, fallback=0):
 	value = e.content(key)
 	kind = type(value)
-	if kind == "int":
-		return value
 	if kind == "float":
-		return int(value)
-	if kind == "string" and mochi.text.valid(value, "integer"):
-		return int(value)
-	return fallback
+		# NaN is the one value unequal to itself; an infinity is past either bound.
+		if value != value or value > content_number_maximum or value < -content_number_maximum - 1:
+			return fallback
+		value = int(value)
+	elif kind == "string" and mochi.text.valid(value, "integer"):
+		value = int(value)
+	elif kind != "int":
+		return fallback
+	if value > content_number_maximum or value < -content_number_maximum - 1:
+		return fallback
+	return value
 
 # content_is_number(value) -> bool: is this value safe to compare numerically?
 # For a field inside a signed payload, where coercing "123" to 123 would change

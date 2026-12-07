@@ -144,8 +144,9 @@ attachment_sniff_length = 4096
 # keeps the type it was declared with.
 attachment_sniff_maximum = 32 * 1024 * 1024
 
-# attachment_relay_maximum bounds one relayed original (attachment_relay). A
-# relay has no row to declare a size, so the ceiling is fixed.
+# attachment_relay_maximum bounds one relayed original (attachment_relay) whose
+# source states no size, as a source whose library predates the statement does.
+# Kept for one release.
 attachment_relay_maximum = 100 * 1024 * 1024
 
 # attachment_room is the name length a filename can hold once the id and its
@@ -180,18 +181,6 @@ def attachment_is_image(name):
         if lower.endswith(ext):
             return True
     return False
-
-def attachment_content_type(name):
-    lower = name.lower()
-    types = {
-        ".gif": "image/gif", ".jpeg": "image/jpeg", ".jpg": "image/jpeg",
-        ".png": "image/png", ".webp": "image/webp", ".pdf": "application/pdf",
-        ".txt": "text/plain", ".svg": "image/svg+xml",
-    }
-    for ext in types:
-        if lower.endswith(ext):
-            return types[ext]
-    return "application/octet-stream"
 
 # attachment_sniff(data) -> string: The image type the bytes carry in their own
 # signature, or "" for bytes that carry none of the image formats below. A
@@ -293,12 +282,15 @@ def attachment_sniff_doctype(text):
 # type to record for an attachment: the type its bytes carry where they carry
 # an image signature, otherwise the declared type, otherwise the name's. Only an
 # attachment declared or named as an image is read: the bytes are in data where
-# the caller holds them, or read back from file storage.
+# the caller holds them, or read back from file storage. The name's type is
+# core's, the same map every serve path types the bytes by, so a row's type
+# agrees with what its route serves.
 def attachment_type(name, declared, file="", data=None):
     if type(declared) != "string":
         declared = ""
-    fallback = declared or attachment_content_type(name)
-    if not declared.lower().startswith("image/") and not attachment_content_type(name).startswith("image/"):
+    named = mochi.file.type(name)
+    fallback = declared or named
+    if not declared.lower().startswith("image/") and not named.startswith("image/"):
         return fallback
     if data == None and file and mochi.file.age(file) != None:
         if hasattr(mochi.file, "head"):
@@ -444,40 +436,25 @@ def attachment_save(a, object, field="files", captions=[], descriptions=[], kind
     return results
 
 # attachment_create(object, name, data, content_type="", caption="",
-# description="", id="", entity="", kind="object") stores an attachment from
-# bytes already in hand (a copy, a decoded payload). Pass id to preserve an
-# existing identifier (federation), entity for a remote-provenance row.
-def attachment_create(object, name, data, content_type="", caption="", description="", id="", entity="", kind="object"):
+# description="", kind="object") stores an attachment from bytes already in
+# hand (a copy, a decoded payload) as an own row under a fresh id. A federated
+# id arrives through attachment_receive or attachment_push_receive, and a
+# remote row through attachment_store.
+def attachment_create(object, name, data, content_type="", caption="", description="", kind="object"):
     kind = attachment_kind(kind)
     name = attachment_name(name)
-    # A federated id is validated, never substituted: the id addresses the bytes
-    # on disk, and changing it breaks the identity every other host knows.
-    if id and not attachment_identifier(id):
-        mochi.log.debug("attachment_create refusing %s: malformed identifier", name)
-        return None
-    # A remote-provenance row records where bytes live, and carries none; the
-    # entity+data combination silently discarded the bytes while recording
-    # their length, so it is refused rather than half-honoured.
-    if entity and data:
-        mochi.log.debug("attachment_create refusing %s: a remote row carries no bytes", name)
-        return None
     # Same ceiling as the upload path: bytes already in hand are no different
     # from bytes arriving over HTTP once they are an attachment.
-    if not entity and len(data) > mochi.file.maximum():
+    if len(data) > mochi.file.maximum():
         mochi.log.debug("attachment_create refusing %s: %d bytes exceeds the object limit", name, len(data))
         return None
-    if not id:
-        id = mochi.uid()
-    # A remote row has no bytes to read, so it keeps its claim.
-    content_type = attachment_type(name, content_type, data=None if entity else data)
-    if not entity:
-        mochi.file.write(attachment_filename(id, name), data)
-    # A remote row carries no bytes, and the documented call passes None for
-    # them; len() would abort the handler rather than record a zero.
-    attachment_row_append(id, object, kind, name, len(data) if data else 0, content_type, "",
+    id = mochi.uid()
+    content_type = attachment_type(name, content_type, data=data)
+    mochi.file.write(attachment_filename(id, name), data)
+    attachment_row_append(id, object, kind, name, len(data), content_type, "",
                           attachment_text(caption, attachment_text_maximum),
                           attachment_text(description, attachment_text_maximum),
-                          mochi.time.now(), entity)
+                          mochi.time.now(), "")
     return attachment_map(attachment_row(id), mochi.app.url(), "")
 
 # attachment_receive(object, name, stream, ..., declared=None) stores an
@@ -500,23 +477,8 @@ def attachment_receive(object, name, stream, content_type="", id="", creator="",
     if not id:
         id = mochi.uid()
     filename = attachment_filename(id, name)
-    # Zero bytes is an empty file, a legitimate attachment, not a failure. The
-    # ceiling is the upload path's, tightened to the declaration when there is
-    # one so a sender cannot write the receiver's whole remaining quota before
-    # the size check; core cuts one byte past the bound either way, so an
-    # oversized transfer is detectable here rather than truncated into a
-    # whole-looking file.
-    limit = mochi.file.maximum()
-    if declared != None and attachment_transfer(declared) < limit:
-        limit = attachment_transfer(declared)
-    size = stream.read.file(filename, maximum=limit)
-    if size > mochi.file.maximum():
-        mochi.log.debug("attachment_receive refusing %s: transfer exceeds the object limit", name)
-        mochi.file.delete(filename)
-        return None
-    if declared != None and not attachment_complete(size, declared):
-        mochi.log.debug("attachment_receive refusing %s: received %d of a declared %d", name, size, declared)
-        mochi.file.delete(filename)
+    size = attachment_receive_bytes(filename, stream, declared)
+    if size == None:
         return None
     content_type = attachment_type(name, content_type, filename)
     attachment_row_append(id, object, kind, name, size, content_type, creator,
@@ -524,6 +486,30 @@ def attachment_receive(object, name, stream, content_type="", id="", creator="",
                           attachment_text(description, attachment_text_maximum),
                           mochi.time.now(), "")
     return attachment_map(attachment_row(id), mochi.app.url(), "")
+
+# attachment_receive_bytes(filename, stream, declared) -> int or None: Writes the
+# bytes arriving on stream to filename and answers their length, or None, with
+# the file removed, for a transfer past the object limit or other than the
+# declared size. Zero bytes is an empty file, a legitimate attachment, not a
+# failure. The ceiling is the upload path's, tightened to the declaration when
+# there is one so a sender cannot write the receiver's whole remaining quota
+# before the size check; core cuts one byte past the bound either way, so an
+# oversized transfer is detectable here rather than truncated into a
+# whole-looking file.
+def attachment_receive_bytes(filename, stream, declared):
+    limit = mochi.file.maximum()
+    if declared != None and attachment_transfer(declared) < limit:
+        limit = attachment_transfer(declared)
+    size = stream.read.file(filename, maximum=limit)
+    if size > mochi.file.maximum():
+        mochi.log.debug("attachment_receive refusing %s: transfer exceeds the object limit", filename)
+        mochi.file.delete(filename)
+        return None
+    if declared != None and not attachment_complete(size, declared):
+        mochi.log.debug("attachment_receive refusing %s: received %d of a declared %d", filename, size, declared)
+        mochi.file.delete(filename)
+        return None
+    return size
 
 # attachment_list(object, entity="", kind="object") returns the attachments of
 # object, a thing of that kind, ordered by rank, as response dicts. Pass the
@@ -663,7 +649,7 @@ def attachment_move(id, position):
 
 # Reports whether a position is a usable rank shape: an integer from 1. A zero
 # or negative one puts a row below the floor every ordering query assumes. A
-# position past the end is insert's and move's to clamp against their own list.
+# position past the end is attachment_move's to clamp against its own list.
 def attachment_position(position):
     if type(position) != "int" or position < 1 or position > attachment_position_maximum:
         mochi.log.debug("attachment position %s is not a rank", str(position))
@@ -703,7 +689,9 @@ def attachment_copy(id, object, requester="", caption="", description="", kind="
         if not mochi.file.exists(source):
             return None
         size = mochi.file.copy(source, destination)
-    if size == None:
+    # mochi.cache.copy answers False where the quota or the disk refuses the
+    # copy. An empty file's 0 is not False in Starlark.
+    if size == None or size == False:
         return None
 
     attachment_row_append(new, object, kind, name, size, row.get("content_type", ""), "",
@@ -713,8 +701,7 @@ def attachment_copy(id, object, requester="", caption="", description="", kind="
     return attachment_map(attachment_row(new), mochi.app.url(), "")
 
 # attachment_fetch(id, requester="") makes sure a remote attachment's bytes are
-# in cache, returning whether they are available. Use this rather than
-# attachment_data to warm the cache - that one reads the object into memory.
+# in cache, returning whether they are available.
 def attachment_fetch(id, requester=""):
     row = attachment_row(id)
     if not row:
@@ -1094,9 +1081,8 @@ def attachment_store(rows, entity, object, kind="object"):
 
 # The annotation half of attachment_store: caption, description and rank are
 # the only fields a restating sender owns. A rank change shifts its siblings,
-# for the reason attachment_move and attachment_insert both do - without it two
-# rows on one object end up sharing a rank and the order is whichever statement
-# landed last.
+# for the reason attachment_move does - without it two rows on one object end
+# up sharing a rank and the order is whichever statement landed last.
 def attachment_annotate(existing, caption, description, rank):
     if not rank or rank == existing.get("rank", 0):
         mochi.db.execute(
@@ -1126,17 +1112,36 @@ def attachment_identifier(id):
 
 # attachment_text reduces a field to a string of at most maximum characters.
 # Anything that is not a string reads as absent rather than rejecting the row,
-# so one malformed field costs a caption and not the attachment.
+# so one malformed field costs a caption and not the attachment. So does text
+# that is not UTF-8: every receiver's decoder refuses it, so a row carrying it
+# lost the whole frame it rode in - the post, the edit or the sync page - for
+# every subscriber the owner fanned it out to.
 def attachment_text(value, maximum):
     if type(value) != "string":
         return ""
-    if len(value) > maximum:
-        return value[:maximum]
-    return value
+    text = attachment_cut(value, maximum) if len(value) > maximum else value
+    # codepoints() reads each byte that is not UTF-8 as U+FFFD, so the text
+    # rejoined differs from itself exactly where one was. The fallback cut
+    # rejoins too, which makes it no longer a prefix of the value.
+    if not value.startswith(text) or "".join(list(text.codepoints())) != text:
+        return ""
+    return text
+
+# attachment_cut(text, length) -> string: text cut to at most length characters,
+# never inside one. A Starlark string is bytes, so text[:length] ended inside a
+# character of any script that spends more than one byte on it.
+def attachment_cut(text, length):
+    if hasattr(mochi.text, "cut"):
+        return mochi.text.cut(text, length)
+    # No character is longer than four bytes, so the first length of them lie
+    # in the first 4 * length bytes, whatever the slice ends inside.
+    return "".join(list(text[:length * 4].codepoints())[:length])
 
 # attachment_number reduces a field to a non-negative integer. Floats are
 # expected rather than exceptional: a number crossing the network as JSON
-# arrives as one.
+# arrives as one. content.star's content_number holds a peer's numbers to the
+# same bound and the same float rules: the two are vendored separately, so a
+# change to one belongs in the other.
 def attachment_number(value):
     kind = type(value)
     if kind == "float":
@@ -1161,10 +1166,29 @@ def attachment_number(value):
 # Byte transfer (requester and responder)
 # ---------------------------------------------------------------------------
 
+# attachment_answer(stream) -> dict or None: The next frame the far end wrote,
+# or None where it wrote none or one that is not a dict. stream.read() hands
+# back whatever value the peer encoded, and .get on a string or a number
+# aborted the handler, skipping the backoff marker, so every request redialled.
+def attachment_answer(stream):
+    response = stream.read()
+    if type(response) != "dict":
+        return None
+    return response
+
 def attachment_backoff_name(id, variant=""):
     if variant:
         return "backoff/" + id + "_" + variant
     return "backoff/" + id
+
+# attachment_refusal_name(id, variant, requester) is where a pull the source
+# refused for who asked rather than for what was asked (a 401 or 403) backs off:
+# under the requester. A caller may run on storage another shares - a visitor
+# on an owner's - and the attachment's own marker there made one refused
+# visitor's verdict the owner's and every other viewer's for the window, and
+# stopped the owner's adoption, which reads the same marker.
+def attachment_refusal_name(id, variant, requester):
+    return "refused/" + requester + "/" + id + ("_" + variant if variant else "")
 
 # Where a pull accumulates an incomplete transfer. Its own prefix, never the
 # served name: cache.append writes straight into the entry so interrupted
@@ -1206,6 +1230,10 @@ def attachment_pull(id, row, requester, variant="", wait=attachment_wait_seconds
     entity = row.get("entity", "")
     if not entity or not requester:
         mochi.log.debug("attachment_pull %s: no entity (%s) or requester (%s)", id, entity, requester)
+        return False
+    refusal = attachment_refusal_name(id, variant, requester)
+    age = mochi.cache.age(refusal)
+    if age != None and age < attachment_backoff_seconds:
         return False
     # requester is the local entity opening the stream; `to` is the source from
     # app state, never a field a response claims. The frame routes by the app's
@@ -1251,14 +1279,20 @@ def attachment_pull(id, row, requester, variant="", wait=attachment_wait_seconds
         mochi.log.debug("attachment_pull %s: stream open to %s failed", id, entity)
         outcome = None
     if stream:
-        response = stream.read()
+        response = attachment_answer(stream)
         if not response:
-            # The stream opened and then died before an answer arrived - the
-            # transport failed, not the source's verdict.
+            # The stream opened and then died before an answer arrived, or
+            # what arrived was not an answer - the transport failed, not the
+            # source's verdict.
             mochi.log.debug("attachment_pull %s: no response", id)
             outcome = None
         elif response.get("status") != "200":
             mochi.log.debug("attachment_pull %s: response %s", id, str(response))
+            if response.get("status") in ["401", "403"]:
+                # About the requester, not the attachment: backed off for
+                # the requester alone, and nobody else's marker is written.
+                mochi.cache.write(refusal, "refused")
+                return False
         else:
             # The source continues from our offset only when it says so: a
             # responder from before resume ignores the field and serves the
@@ -1268,10 +1302,17 @@ def attachment_pull(id, row, requester, variant="", wait=attachment_wait_seconds
                 mochi.log.debug("attachment_pull %s: source restarted the transfer", id)
                 offset = 0
                 restart = True
+            # A source stating another size than the row's has other bytes than
+            # the row describes, and no transfer of them could complete: asked
+            # again they would only cross the wire to be thrown away. A source
+            # whose library predates the statement states none.
+            stated = response.get("size")
+            if not variant and type(stated) == "int" and stated != declared - offset:
+                mochi.log.debug("attachment_pull %s: the source states %d bytes where %d are due", id, stated, declared - offset)
             # Bound the transfer to the size the row declares, so a peer cannot
             # push gigabytes through the disk before the size check runs. Core
             # cuts one byte past the bound, so an overrun fails the check below.
-            if not variant and declared > 0:
+            elif not variant and declared > 0:
                 # Through the partial, so bytes survive an interruption and
                 # the next attempt continues instead of starting over. The
                 # append finishes the transfer under its hold: a complete one is
@@ -1319,10 +1360,6 @@ def attachment_pull(id, row, requester, variant="", wait=attachment_wait_seconds
         mochi.cache.write(marker, "unreachable" if outcome == None else "refused")
     return outcome
 
-# attachment_complete judges a pulled body against the size the row declares.
-# Originals only - a variant's size is not known ahead of time. Both directions
-# matter: a short body is a truncated transfer, and accepting it caches a prefix
-# that is then served as whole and never retried.
 # attachment_transfer(declared, variant) -> int: the ceiling one pull may write.
 # Every transfer is bounded, and maximum=0 is core's UNBOUNDED sentinel (its
 # 10 GB object maximum) rather than "nothing" - so neither a variant, which
@@ -1335,6 +1372,10 @@ def attachment_transfer(declared, variant=""):
         return attachment_variant_maximum
     return declared if declared > 0 else 1
 
+# attachment_complete judges a pulled body against the size the row declares.
+# Both directions matter: a short body is a truncated transfer, and accepting
+# it caches a prefix that is then served as whole and never retried. A variant
+# declares no size, so only its ceiling judges it.
 def attachment_complete(written, declared, variant=""):
     if variant:
         # A variant declares no size, so exactness is not available - but the
@@ -1395,11 +1436,18 @@ def attachment_respond(e, container, authorize, member=None):
     # variant that cannot be produced falls back to the original. The name
     # answered is the variant's, which the relay types the bytes by: a WebP's
     # variant is a JPEG, and a PNG's may be.
+    # Every answer states the size of the body that follows it: a relay holds
+    # the body to it and tells its client the length, where without one it
+    # could only cut an original off at a fixed ceiling.
     variant = e.content("variant", "")
     if variant and attachment_is_image(row["name"]):
         name = mochi.image.variant(attachment_filename(id, row["name"]), attachment_variant_kind(variant))
         if name:
-            e.write({"status": "200", "name": attachment_variant_answered(row["name"], variant, name)})
+            answer = {"status": "200", "name": attachment_variant_answered(row["name"], variant, name)}
+            size = mochi.cache.size(name)
+            if size != None:
+                answer["size"] = size
+            e.write(answer)
             e.write.cache(name)
             return
 
@@ -1408,23 +1456,23 @@ def attachment_respond(e, container, authorize, member=None):
     # a core whose file writer takes an offset - and CONFIRMED by echoing it
     # in the answer: the requester appends only on that echo, so a responder
     # that cannot resume (this branch untaken) serves the whole file and the
-    # requester starts over cleanly. Bounds-checked against the row's size,
-    # which for a local row is the file's.
+    # requester starts over cleanly. Bounds-checked against the file's size.
     # The status goes out before the body, so an own row whose file is missing
     # (the orphan attachment_copy guards against) would
     # answer 200 with nothing behind it - which attachment_pull reads as a
     # transport failure and retries every backoff forever instead of learning
     # the bytes are gone.
     filename = attachment_filename(id, row["name"])
-    if mochi.file.age(filename) == None:
+    size = mochi.file.size(filename)
+    if size == None:
         e.write({"status": "404"})
         return
     offset = attachment_number(e.content("offset", 0))
-    if offset and not variant and offset < attachment_number(row.get("size", 0)):
-        e.write({"status": "200", "offset": offset, "name": row["name"]})
+    if offset and not variant and offset < size:
+        e.write({"status": "200", "offset": offset, "name": row["name"], "size": size - offset})
         e.write.file(filename, offset=offset)
         return
-    e.write({"status": "200", "name": row["name"]})
+    e.write({"status": "200", "name": row["name"], "size": size})
     e.write.file(filename)
 
 # attachment_relay(a, container, id, variant) streams an attachment of a
@@ -1451,7 +1499,7 @@ def attachment_relay(a, container, id, variant=""):
         if not stream:
             a.error.label(503, "attachment.errors.unavailable")
             return
-        response = stream.read()
+        response = attachment_answer(stream)
         if not response:
             a.error.label(503, "attachment.errors.unavailable")
             return
@@ -1467,12 +1515,27 @@ def attachment_relay(a, container, id, variant=""):
     name = response.get("name")
     if type(name) == "string" and name:
         a.header("Content-Type", mochi.file.type(name))
+    # The source states the size of what it sends, and the relay is held to it
+    # exactly and sends it as the length: an original of any size the platform
+    # stores goes through whole. A variant keeps its own ceiling, as the pull
+    # holds one to it.
+    size = response.get("size")
+    ceiling = attachment_variant_maximum if variant else mochi.file.maximum()
+    if type(size) == "int" and size >= 0 and size <= ceiling:
+        a.write.stream(stream, maximum=size if size > 0 else 1, size=size)
+        return
     a.write.stream(stream, maximum=attachment_variant_maximum if variant else attachment_relay_maximum)
 
-# attachment_push(container, object, stored, requester) streams locally saved
-# attachments to container's owner, one attachment/push stream each: metadata,
-# bytes, ack. The owner is canonical, so a row only exists downstream of the
-# bytes it describes; the first failure stops the batch and the caller unwinds.
+# attachment_push(container, object, stored, requester) -> bool: delivers
+# locally saved attachments to container's owner as one set. Each file's bytes
+# go on an attachment/push stream of their own - metadata, bytes, ack - and the
+# owner holds them with no row; a last stream then commits the set, and the
+# owner records every row of it at once and announces them. The owner is
+# canonical, so a row only exists downstream of the bytes it describes. False
+# leaves the owner holding none of the set, and the caller unwinds: a set
+# recorded file by file left the owner and every other subscriber showing the
+# files before the failure while the uploader was told it failed, and the retry
+# duplicated them.
 def attachment_push(container, object, stored, requester):
     if not requester:
         return False
@@ -1480,63 +1543,83 @@ def attachment_push(container, object, stored, requester):
     # comptroller-shaped distinction attachment_pull carries.
     services = mochi.app.services()
     service = services[0] if services else mochi.app.url()
+    headers = {"from": requester, "to": container, "service": service, "event": "attachment/push"}
+    staged = []
     for attachment in stored:
         id = attachment["id"]
-        stream = mochi.stream(
-            {"from": requester, "to": container, "service": service, "event": "attachment/push"},
-            {"object": object, "id": id, "name": attachment["name"],
-             "size": attachment.get("size", 0),
-             "content_type": attachment.get("type") or attachment.get("content_type", ""),
-             "caption": attachment.get("caption", ""),
-             "description": attachment.get("description", "")})
+        entry = {"id": id, "name": attachment["name"],
+                 "size": attachment.get("size", 0),
+                 "content_type": attachment.get("type") or attachment.get("content_type", ""),
+                 "caption": attachment.get("caption", ""),
+                 "description": attachment.get("description", "")}
+        content = dict(entry)
+        content["object"] = object
+        content["stage"] = True
+        stream = mochi.stream(headers, content)
         if not stream:
             return False
         # Two phases, strictly alternating: the owner answers on the metadata
         # before any byte moves, so whichever side writes, the other reads. A
-        # 200 at the go-ahead is the retry case and the bytes stay home.
-        response = stream.read()
+        # 200 at the go-ahead is an attachment the owner already records, and
+        # the bytes stay home.
+        response = attachment_answer(stream)
         status = response.get("status") if response else ""
         if status == "200":
             continue
         if status != "100":
             return False
         # write.file closes the write side when the bytes are sent, so the ack
-        # read below is unambiguous: the owner answers after its row exists.
+        # read below is unambiguous: the owner answers once it holds them.
         written = stream.write.file(attachment_filename(id, attachment["name"]))
         if written == None:
             return False
-        response = stream.read()
+        response = attachment_answer(stream)
         if not response or response.get("status") != "200":
             return False
-    return True
+        # An owner whose library predates the commit records the row as it
+        # acks, and says nothing of holding the bytes.
+        if response.get("staged") == True:
+            staged.append(entry)
+    if not staged:
+        return True
+    stream = mochi.stream(headers, {"object": object, "commit": staged})
+    if not stream:
+        return False
+    response = attachment_answer(stream)
+    return response != None and response.get("status") == "200"
 
-# attachment_push_receive(e, object, creator="", kind="object") answers one
-# attachment/push stream: validate the claims, stream the bytes, write the own
-# row, ack. AUTHORIZATION IS THE CALLING HANDLER'S, as for the HTTP upload
-# action, and so is deciding what kind of thing object is.
+# attachment_push_receive(e, object, creator="", kind="object") -> list: Answers
+# one attachment/push stream, and returns the rows this call recorded, as
+# response dicts: none for a file held for its set's commit, for a repeat and
+# for a refusal. A stream carries one file's bytes, held with no row, or the
+# commit naming the set (attachment_push_commit). AUTHORIZATION IS THE CALLING
+# HANDLER'S, as for the HTTP upload action, and so is deciding what kind of
+# thing object is; the handler announces what this returns, and only that.
 def attachment_push_receive(e, object, creator="", kind="object"):
     kind = attachment_kind(kind)
+    commit = e.content("commit")
+    if commit != None:
+        return attachment_push_commit(e, object, commit, creator, kind)
     id = e.content("id")
     if not attachment_identifier(id):
         e.write({"status": "400"})
-        return None
+        return []
     # An id bound to another owner must not be repointed (attachment_store's
     # rule); one already bound to THIS owner is a retry of a push whose ack
     # was lost, and answering 200 without touching anything makes the retry
-    # safe rather than a duplicate.
+    # safe rather than a duplicate. It records nothing, so the handler logs
+    # and announces nothing: answering the row as if new let any member replay
+    # a push for any id on the object and be credited with it each time.
     if attachment_conflict(id, object, kind):
         e.write({"status": "409"})
-        return None
+        return []
     if attachment_exists(id):
         e.write({"status": "200"})
-        return attachment_map(attachment_row(id), mochi.app.url(), "")
+        return []
     name = attachment_name(attachment_text(e.content("name", ""), attachment_name_maximum))
     if not name:
         e.write({"status": "400"})
-        return None
-    content_type = attachment_text(e.content("content_type", ""), attachment_name_maximum)
-    caption = attachment_text(e.content("caption", ""), attachment_text_maximum)
-    description = attachment_text(e.content("description", ""), attachment_text_maximum)
+        return []
     declared = attachment_number(e.content("size", 0))
     # Go-ahead: the metadata passed judgement, so invite the bytes. The pusher
     # reads this before writing them (see attachment_push on why the phases
@@ -1548,14 +1631,89 @@ def attachment_push_receive(e, object, creator="", kind="object"):
     # that quota was recorded at its truncated length and acked 200 - every
     # subscriber then pulled a prefix that looked complete, because the row
     # agreed with it.
-    attachment = attachment_receive(object, name, e, content_type, id,
-                                    creator=creator, caption=caption, description=description,
+    if e.content("stage") == True:
+        if attachment_receive_bytes(attachment_filename(id, name), e, declared) == None:
+            e.write({"status": "400"})
+            return []
+        e.write({"status": "200", "staged": True})
+        return []
+    # A pusher whose library predates the commit sends no stage and expects
+    # the row now, as before. Kept for one release.
+    attachment = attachment_receive(object, name, e,
+                                    attachment_text(e.content("content_type", ""), attachment_name_maximum), id,
+                                    creator=creator,
+                                    caption=attachment_text(e.content("caption", ""), attachment_text_maximum),
+                                    description=attachment_text(e.content("description", ""), attachment_text_maximum),
                                     declared=declared, kind=kind)
     if not attachment:
         e.write({"status": "400"})
-        return None
+        return []
     e.write({"status": "200"})
-    return attachment
+    return [attachment]
+
+# attachment_push_commit(e, object, commit, creator, kind) -> list: Records the
+# set a pusher's files were held for, every row in one transaction, once each
+# file is shown to have arrived whole at the size the commit names. A set with
+# a member missing, cut short or malformed records none of it, and the files
+# held for it are removed. An id already recorded on object is a repeated
+# commit and is skipped, so a commit whose ack was lost can be sent again.
+def attachment_push_commit(e, object, commit, creator, kind):
+    if type(commit) not in ["list", "tuple"] or not commit or len(commit) > attachment_store_maximum:
+        e.write({"status": "400"})
+        return []
+    refused = ""
+    held = []
+    entries = []
+    seen = {}
+    for entry in commit:
+        if type(entry) != "dict" or not attachment_identifier(entry.get("id")):
+            refused = "400"
+            continue
+        id = entry["id"]
+        if id in seen:
+            continue
+        seen[id] = True
+        if attachment_conflict(id, object, kind):
+            refused = "409"
+            continue
+        if attachment_exists(id):
+            continue
+        name = attachment_name(attachment_text(entry.get("name", ""), attachment_name_maximum))
+        if not name:
+            refused = "400"
+            continue
+        filename = attachment_filename(id, name)
+        held.append(filename)
+        declared = attachment_number(entry.get("size", 0))
+        if mochi.file.size(filename) != declared:
+            mochi.log.debug("attachment_push_commit refusing %s: not held at the %d bytes committed", id, declared)
+            refused = "400"
+            continue
+        entries.append({
+            "id": id, "name": name, "size": declared,
+            "content_type": attachment_type(name, attachment_text(entry.get("content_type", ""), attachment_name_maximum), filename),
+            "caption": attachment_text(entry.get("caption", ""), attachment_text_maximum),
+            "description": attachment_text(entry.get("description", ""), attachment_text_maximum),
+        })
+    if refused:
+        # No row names these files, so nothing else is removed with them.
+        for filename in held:
+            mochi.file.delete(filename)
+        e.write({"status": refused})
+        return []
+    if entries:
+        created = mochi.time.now()
+        handle = mochi.db.transaction()
+        for entry in entries:
+            handle.execute(
+                """insert into attachments ( id, object, kind, entity, name, size, content_type, creator, caption, description, rank, created )
+                   values ( ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ( select coalesce( max( rank ), 0 ) + 1 from attachments where object=? and kind=? ), ? )""",
+                entry["id"], object, kind, entry["name"], entry["size"], entry["content_type"],
+                creator, entry["caption"], entry["description"], object, kind, created)
+        handle.commit()
+    e.write({"status": "200"})
+    prefix = mochi.app.url()
+    return [attachment_map(attachment_row(entry["id"]), prefix, "") for entry in entries]
 
 # attachment_accept(rows, sender, object, requester="", kind="object") stores
 # the rows as attachment_store does, then takes each one's bytes in from the
@@ -1567,7 +1725,7 @@ def attachment_accept(rows, sender, object, requester="", kind="object"):
     # from that row's entity and rewrites it to own - charging this user's quota
     # for a row the sender has nothing to do with. Each adopt is a synchronous
     # P2P stream, so the batch is bounded well below the store's row cap.
-    accepted = attachment_store(rows, sender, object, kind)
+    accepted = attachment_store(rows, sender, object, kind)  # attachment-ok: the library's; the app's handler authorizes the sender, as for attachment_store itself
     for id in accepted[:attachment_adopt_maximum]:
         # No wait: message handlers run one at a time for the user and app,
         # and a row this cannot adopt stays remote, pulled on first serve.
@@ -1611,6 +1769,13 @@ def attachment_adopt(id, requester="", wait=attachment_wait_seconds):
     # moved into place whole, never written over a file being served.
     filename = attachment_filename(id, row["name"])
     size = mochi.cache.copy(attachment_cache_name(id), filename)
+    if size == False:
+        # The quota or the disk refused the copy. The row stays remote and is
+        # served from the cached copy, as an attachment this user cannot hold
+        # is; raising here ended the submission's handler half done. An empty
+        # file's 0 is not False in Starlark.
+        mochi.log.debug("attachment_adopt %s: the copy into storage was refused", id)
+        return False
     if size == None:
         # The cached copy is gone: another request adopted the attachment and
         # dropped it, or the cache evicted it.
@@ -1631,7 +1796,7 @@ def attachment_adopt(id, requester="", wait=attachment_wait_seconds):
 # Removes stored files no row references - a create writes the file before the
 # row, so an abort leaves an orphan. age guards an upload still in flight, whose
 # file is indistinguishable from an orphan until its row lands; a handler cannot
-# outlive the Starlark time limit. Skipped where mochi.file.age is unavailable.
+# outlive the Starlark time limit.
 def attachment_sweep(age=3600):
     files = mochi.file.list("")
     if not files:

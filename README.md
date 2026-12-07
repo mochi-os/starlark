@@ -14,6 +14,9 @@ apps stay self-contained and pin the version they shipped with.
   the service that owns it, held in cache space for the response's max-age.
 - `recommendations.star` - the recommendations service's list for a type and
   language, held in cache space for an hour.
+- `content.star` - reads values a peer or client supplied without aborting
+  the handler: each field as the type the caller is about to use, or the
+  fallback.
 - `games.star` - the turn-based games' shared protocol (chess, go, words):
   version-tuple ordering over complete snapshots, reconciliation, the inbound
   event gate, and the chat and message-list actions. Each app passes its own
@@ -25,7 +28,11 @@ apps stay self-contained and pin the version they shipped with.
 
 `make check` runs what a standalone checkout can verify: syntax (Starlark is
 syntactically a Python subset and this file stays inside the overlap), no name
-defined twice, and no module-level constant used above its definition. The
+defined twice, and no module-level constant used above its definition. It then
+runs the unit tests in `tools/test_*.py`, which execute a module as Python
+against a scripted `mochi` to reach interleavings and core answers no request
+can be timed or made to produce (two adopters racing, a copy the quota
+refuses). The
 behavioural suite needs a running server and lives with the platform: the
 `test` app drives every function, and `claude/scripts/p2p-test.py` drives the
 P2P paths end to end. Run both there before shipping a library change.

@@ -44,9 +44,9 @@ def library(mochi):
 class Store:
     """One user's attachment row and cache, as two requests share them."""
 
-    def __init__(self, cached):
+    def __init__(self, cached, copied=632):
         self.row = {"id": "a1", "object": "post/1", "entity": "remote", "name": "photo.jpg",
-                    "content_type": "image/jpeg", "size": 632}
+                    "content_type": "image/jpeg", "size": 632, "created": 1}
         self.cache = set()
         self.reads = 0
         self.adopted = None
@@ -55,10 +55,14 @@ class Store:
             "mochi.cache.path": lambda name: name if name in self.cache else None,
             # Nothing else is transferring: the wait answers what is there.
             "mochi.cache.wait": lambda name, partial, limit: name in self.cache,
-            "mochi.cache.copy": lambda name, filename: 632 if name in self.cache else None,
+            # copied is what the copy answers for a cached entry: its size, or
+            # False where the quota or the disk refuses it.
+            "mochi.cache.copy": lambda name, filename: copied if name in self.cache else None,
             "mochi.cache.delete": self.cache.discard,
             "mochi.file.clean": lambda name, room: name,
             "mochi.file.maximum": lambda: 1 << 30,
+            "mochi.file.type": lambda name: "image/jpeg",
+            "mochi.uid": lambda: "b" * 32,
         }
         self.mochi = Mochi(handlers)
         self.scope = library(self.mochi)
@@ -96,6 +100,27 @@ class TestAdopt(unittest.TestCase):
         store = Store(cached=False)
         store.scope["attachment_adopt"]("a1", "requester")
         self.assertIn("mochi.stream", store.mochi.calls)
+
+    def test_a_copy_the_quota_refuses_leaves_the_row_remote(self):
+        # The serve then falls through to the cached copy, and the submission
+        # adopting it carries on to its notification and fan-out.
+        store = Store(cached=True, copied=False)
+        self.assertFalse(store.scope["attachment_adopt"]("a1", "requester"))
+        self.assertNotIn("mochi.db.execute", store.mochi.calls, "THE POINT: a refused copy flipped the row to own")
+        self.assertIn(store.scope["attachment_cache_name"]("a1"), store.cache, "the cached copy is still served")
+
+
+class TestCopy(unittest.TestCase):
+
+    def test_a_copy_the_quota_refuses_records_no_row(self):
+        store = Store(cached=True, copied=False)
+        self.assertIsNone(store.scope["attachment_copy"]("a1", "post/2", "requester"))
+        self.assertNotIn("mochi.db.execute", store.mochi.calls, "a refused copy was recorded as an attachment")
+
+    def test_a_copy_that_fits_is_recorded(self):
+        store = Store(cached=True)
+        store.scope["attachment_copy"]("a1", "post/2", "requester")
+        self.assertIn("mochi.db.execute", store.mochi.calls)
 
 
 class Table:
