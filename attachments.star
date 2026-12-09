@@ -435,6 +435,26 @@ def attachment_save(a, object, field="files", captions=[], descriptions=[], kind
     attachment_sweep_due()
     return results
 
+# attachment_fits(a, field="files") -> whether the request's files fit: each
+# within the size one attachment may be, and all within the storage left.
+# Asked before work that saves them, whose a.upload raises for one that does
+# not and ends the handler part way, with nothing it began undone.
+def attachment_fits(a, field="files"):
+    files = a.files(field)
+    if not files:
+        return True
+    return attachment_within([file.get("size", 0) for file in files], mochi.file.maximum(), mochi.file.remaining())
+
+# attachment_within(sizes, maximum, remaining) -> whether files of these sizes
+# fit: none larger than maximum, all together no more than remaining.
+def attachment_within(sizes, maximum, remaining):
+    total = 0
+    for size in sizes:
+        if size > maximum:
+            return False
+        total += size
+    return total <= remaining
+
 # attachment_create(object, name, data, content_type="", caption="",
 # description="", kind="object") stores an attachment from bytes already in
 # hand (a copy, a decoded payload) as an own row under a fresh id. A federated
